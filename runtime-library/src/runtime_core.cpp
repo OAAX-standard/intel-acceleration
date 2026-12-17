@@ -377,14 +377,15 @@ static bool dispatch_to_slot(int model_id, int slot_idx, Tensors* input,
     std::vector<bool> given(m.input_names.size(), false);
     for (int i = 0; i < input->num_tensors; ++i) {
       TensorDescriptor& td = input->tensors[i];
-      ov::Shape shape;
-      for (int j = 0; j < td.rank; ++j) shape.push_back((size_t)td.shape[j]);
       size_t idx = m.input_index_by_name.at(td.name);
       given[idx] = true;
-      // Zero-copy: the request reads the caller's buffer, which the slot keeps
-      // alive until the inference completes.
-      req.set_input_tensor(
-          idx, ov::Tensor(map_to_ov_type(td.data_type), shape, td.data));
+      ov::Tensor dst = req.get_input_tensor(idx);
+      if (td.data_size != dst.get_byte_size())
+        throw std::runtime_error("input '" + std::string(td.name) + "' has " +
+                                 std::to_string(td.data_size) +
+                                 " bytes, model expects " +
+                                 std::to_string(dst.get_byte_size()));
+      memcpy(dst.data(), td.data, td.data_size);
     }
     for (size_t idx = 0; idx < given.size(); ++idx)
       if (!given[idx]) req.set_input_tensor(idx, zero_input(m, idx));
