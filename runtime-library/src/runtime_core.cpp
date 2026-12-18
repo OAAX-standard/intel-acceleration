@@ -140,9 +140,6 @@ struct ModelState {
   std::vector<std::string> output_names;
   std::vector<ov::PartialShape> output_shapes;
   std::atomic<uint64_t> failed_requests{0};
-  // Stand-ins for inputs a request leaves out (see zero_input()).
-  std::mutex zero_inputs_mutex;
-  std::vector<ov::Tensor> zero_inputs;
   std::atomic<bool> warned_missing_input{false};
   std::string temp_dir;
   std::string effective_device;
@@ -341,24 +338,17 @@ static Tensors* build_output(int model_id, int slot_idx, int request_id) {
   return out;
 }
 
-// An input the request did not send is fed zeros. It must be set on every
-// request: the slot's infer request otherwise still points at the buffer of
-// the previous request, which has been freed since. Hosts do leave inputs out
-// (a model input they have no value for), so this is not an error.
-static ov::Tensor zero_input(ModelState& m, size_t idx) {
-  std::lock_guard<std::mutex> lock(m.zero_inputs_mutex);
-  if (m.zero_inputs.empty()) m.zero_inputs.resize(m.input_names.size());
-  if (!m.zero_inputs[idx]) {
-    ov::Tensor t(m.input_types[idx], m.input_shapes[idx].to_shape());
-    memset(t.data(), 0, t.get_byte_size());
-    m.zero_inputs[idx] = t;
-  }
+// An input the request did not send is fed zeros, written into the slot's own
+// input tensor so that no tensor is shared between slots. Hosts do leave inputs
+// out (a model input they have no value for), so this is not an error.
+static void zero_fill_input(ModelState& m, ov::InferRequest& req, size_t idx) {
+  ov::Tensor dst = req.get_input_tensor(idx);
+  memset(dst.data(), 0, dst.get_byte_size());
   if (!m.warned_missing_input.exchange(true))
     g_logger->warn(
         "[model {}] Input '{}' was not sent with the request; "
         "zeros are used for inputs that are left out",
         m.id, m.input_names[idx]);
-  return m.zero_inputs[idx];
 }
 
 // ─── Slot dispatcher ─────────────────────────────────────────────────────────
@@ -379,6 +369,13 @@ static bool dispatch_to_slot(int model_id, int slot_idx, Tensors* input,
       TensorDescriptor& td = input->tensors[i];
       size_t idx = m.input_index_by_name.at(td.name);
       given[idx] = true;
+      if (m.input_shapes[idx].is_dynamic()) {
+        ov::Shape shape;
+        for (int j = 0; j < td.rank; ++j) shape.push_back((size_t)td.shape[j]);
+        req.set_input_tensor(
+            idx, ov::Tensor(map_to_ov_type(td.data_type), shape, td.data));
+        continue;
+      }
       ov::Tensor dst = req.get_input_tensor(idx);
       if (td.data_size != dst.get_byte_size())
         throw std::runtime_error("input '" + std::string(td.name) + "' has " +
@@ -388,7 +385,7 @@ static bool dispatch_to_slot(int model_id, int slot_idx, Tensors* input,
       memcpy(dst.data(), td.data, td.data_size);
     }
     for (size_t idx = 0; idx < given.size(); ++idx)
-      if (!given[idx]) req.set_input_tensor(idx, zero_input(m, idx));
+      if (!given[idx]) zero_fill_input(m, req, idx);
     g_logger->debug("[model {} slot {}] start_async()", model_id, slot_idx);
     s.started = true;
     req.start_async();
@@ -1176,7 +1173,7 @@ static std::string validate_input(const ModelState& m, const Tensors* in) {
              " bytes but its shape and dtype need " + std::to_string(expected);
     if (expected > 0 && !td.data) return "input '" + name + "' has no data";
   }
-  // Inputs that are left out get zeros (see zero_input()), which needs a
+  // Inputs that are left out get zeros (see zero_fill_input()), which needs a
   // known size.
   for (size_t idx = 0; idx < seen.size(); ++idx)
     if (!seen[idx] && m.input_shapes[idx].is_dynamic())
