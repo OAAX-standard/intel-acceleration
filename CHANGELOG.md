@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [2.0.3] - 2026-12-17
+
+### Runtime Library — GPU performance
+
+- **Inputs are copied into the infer request's own tensor** instead of rebinding the request to the caller's buffer
+  on every frame. Re-binding a new host pointer each frame made the GPU plugin re-import the memory, which roughly
+  halved iGPU throughput. The caller still owns its buffer.
+- An input whose byte size does not match the model's input tensor now fails the inference instead of being copied.
+
 ## [2.0.2] - 2026-11-14
 
 ### Runtime Library — robustness
